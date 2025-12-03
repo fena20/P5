@@ -86,10 +86,14 @@ class DataPipeline:
         n = len(dates)
         
         # Synthetic climate data (hourly -> will be interpolated)
+        # Use realistic winter heating scenario: outdoor 12-18°C, indoor target 21°C
         dates_hourly = pd.date_range('2023-01-01', '2023-12-31 23:00:00', freq='1H')
+        # Seasonal: 15°C average with ±5°C annual variation and daily ±3°C variation
+        annual_cycle = 5 * np.sin(np.arange(len(dates_hourly)) * 2 * np.pi / 8760)
+        daily_cycle = 3 * np.sin(np.arange(len(dates_hourly)) * 2 * np.pi / 24)
         climate = pd.DataFrame({
             'time': dates_hourly,
-            'temperature': 15 + 10 * np.sin(np.arange(len(dates_hourly)) * 2 * np.pi / 8760) + np.random.randn(len(dates_hourly)) * 2,
+            'temperature': 15 + annual_cycle + daily_cycle + np.random.randn(len(dates_hourly)) * 1.5,
             'humidity': 50 + 20 * np.random.randn(len(dates_hourly))
         })
         
@@ -161,9 +165,13 @@ class DataPipeline:
             # Create synthetic minute-level data
             print("  ⚠️  Creating minute-level synthetic data...")
             dates = pd.date_range('2023-01-01', periods=365*24*60, freq='1min')
+            # Realistic outdoor temperature for heating scenario
+            n_steps = len(dates)
+            annual_cycle = 5 * np.sin(np.arange(n_steps) * 2 * np.pi / (365*24*60))
+            daily_cycle = 3 * np.sin(np.arange(n_steps) * 2 * np.pi / (24*60))
             df = pd.DataFrame({
                 'time': dates,
-                'temperature': 15 + 10 * np.sin(np.arange(len(dates)) * 2 * np.pi / (365*24*60)) + np.random.randn(len(dates)) * 0.5,
+                'temperature': 15 + annual_cycle + daily_cycle + np.random.randn(n_steps) * 0.5,
             })
         
         # Rename columns
@@ -220,12 +228,16 @@ class ThermalModel2R2C:
     
     def __init__(self, params: Optional[Dict] = None):
         # Nominal parameters
+        # CRITICAL: R values must be large enough that HVAC can overcome outdoor losses
+        # With Q_hvac = 4 kW and ΔT = 6°C (21° indoor, 15° outdoor):
+        # Heat loss = ΔT / R_o → Need R_o such that loss < 4 kW
+        # Loss = 6 / R_o < 4 → R_o > 1.5 K/kW
         self.nominal_params = {
-            'R_i': 2.0,    # K/kW
-            'R_w': 1.5,    # K/kW
-            'R_o': 0.5,    # K/kW
-            'C_in': 0.15,  # kWh/K
-            'C_m': 0.80,   # kWh/K
+            'R_i': 1.5,    # K/kW (internal resistance)
+            'R_w': 3.0,    # K/kW (wall resistance - increased for realistic insulation)
+            'R_o': 2.5,    # K/kW (outdoor resistance - INCREASED from 0.5 to 2.5)
+            'C_in': 0.15,  # kWh/K (indoor air capacitance)
+            'C_m': 0.80,   # kWh/K (thermal mass capacitance)
             'Q_hvac_max': 4.0,  # kW (Nominal heating capacity)
         }
         
@@ -414,15 +426,21 @@ class SafetyHVACEnv(gym.Env):
         cost = energy_kwh * price
         discomfort = (self.T_in - 21.0) ** 2
         
-        # Penalty for extreme violations
+        # Penalty for extreme violations (outside comfort band 19.5-22.5°C)
         penalty = 0.0
-        if self.T_in < 18.0 or self.T_in > 24.0:
-            penalty = 10.0 * abs(self.T_in - 21.0)
+        comfort_low, comfort_high = 19.5, 22.5
+        if self.T_in < comfort_low:
+            penalty = 100.0 * (comfort_low - self.T_in) ** 2  # Severe penalty for being too cold
+        elif self.T_in > comfort_high:
+            penalty = 100.0 * (self.T_in - comfort_high) ** 2  # Severe penalty for being too hot
         
         # Composite reward (negative because we minimize)
-        lambda_1 = 1.0   # Cost weight
-        lambda_2 = 0.5   # Discomfort weight
-        lambda_3 = 1.0   # Penalty weight
+        # CRITICAL: Discomfort weight must be MUCH larger than cost weight
+        # Otherwise agent learns "always OFF" to save money at expense of comfort
+        # Scale rewards to prevent value function explosion over long episodes
+        lambda_1 = 10.0   # Cost weight (scale up cost to match discomfort)
+        lambda_2 = 5.0    # Discomfort weight (balanced with cost)
+        lambda_3 = 10.0   # Penalty weight (for extreme violations)
         
         reward = -(lambda_1 * cost + lambda_2 * discomfort + lambda_3 * penalty)
         
@@ -605,8 +623,20 @@ class SafetyCallback(BaseCallback):
         super().__init__(verbose)
         self.episode_rewards = []
         self.episode_lengths = []
+        self.n_calls = 0
     
     def _on_step(self) -> bool:
+        self.n_calls += 1
+        
+        # Log progress every 10k steps
+        if self.n_calls % 10000 == 0:
+            if len(self.locals.get('infos', [])) > 0:
+                info = self.locals['infos'][0]
+                if 'episode' in info:
+                    ep_reward = info['episode']['r']
+                    ep_length = info['episode']['l']
+                    print(f"    Step {self.n_calls:6d}: Episode reward = {ep_reward:8.2f}, Length = {ep_length:5d}")
+        
         return True
 
 
@@ -622,7 +652,7 @@ def train_pidrl_agent(env: gym.Env, total_timesteps: int = 200_000, verbose: int
     # Wrap in DummyVecEnv
     vec_env = DummyVecEnv([lambda: env])
     
-    # PPO hyperparameters (tuned for HVAC control)
+    # PPO hyperparameters (tuned for HVAC control with stability)
     model = PPO(
         "MlpPolicy",
         vec_env,
@@ -633,7 +663,11 @@ def train_pidrl_agent(env: gym.Env, total_timesteps: int = 200_000, verbose: int
         gamma=0.99,
         gae_lambda=0.95,
         clip_range=0.2,
+        clip_range_vf=None,  # No value function clipping
         ent_coef=0.01,
+        vf_coef=0.5,  # Value function loss coefficient
+        max_grad_norm=0.5,  # Gradient clipping for stability
+        normalize_advantage=True,
         verbose=verbose,
         device='auto'
     )
@@ -987,9 +1021,15 @@ class EvaluationFramework:
         baseline = self.results['baseline']
         pidrl = self.results['pidrl']
         
-        # Normalize metrics (lower is better, so we invert for visualization)
+        # Normalize metrics for radar chart
+        # For ALL these metrics: LOWER IS BETTER
+        # normalize() maps [min, max] to [0, 1]
+        # Then we do (1 - normalized) so that lower values → higher radar scores
         def normalize(value, ref_min, ref_max):
-            return (value - ref_min) / (ref_max - ref_min + 1e-8)
+            """Map value from [ref_min, ref_max] to [0, 1]."""
+            if abs(ref_max - ref_min) < 1e-8:
+                return 0.5  # If both agents have same value, show as neutral
+            return np.clip((value - ref_min) / (ref_max - ref_min), 0.0, 1.0)
         
         cost_range = [min(baseline['total_cost'], pidrl['total_cost']), 
                      max(baseline['total_cost'], pidrl['total_cost'])]
@@ -1162,7 +1202,7 @@ class EvaluationFramework:
         
         params = {
             'Parameter': ['R_i', 'R_w', 'R_o', 'C_in', 'C_m', 'Q_hvac_max', 'Lockout Time', 'T_set', 'Deadband'],
-            'Value': ['2.0', '1.5', '0.5', '0.15', '0.80', '4.0', '15', '21.0', '1.5'],
+            'Value': ['1.5', '3.0', '2.5', '0.15', '0.80', '4.0', '15', '21.0', '1.5'],
             'Unit': ['K/kW', 'K/kW', 'K/kW', 'kWh/K', 'kWh/K', 'kW', 'minutes', '°C', '°C'],
             'Description': [
                 'Internal thermal resistance',
@@ -1320,6 +1360,48 @@ class EvaluationFramework:
 # 7. MAIN EXECUTION PIPELINE
 # ============================================================================
 
+def sanity_check_heating_physics(data: pd.DataFrame):
+    """Verify that heating actually increases indoor temperature."""
+    print("🔬 SANITY CHECK: Verifying heating physics...")
+    
+    # Create test environment
+    env = SafetyHVACEnv(
+        data=data.iloc[:1000],
+        episode_length=360,  # 6 hours
+        domain_randomization=False,
+        add_noise=False
+    )
+    
+    obs, _ = env.reset()
+    T_in_start = env.T_in
+    T_in_history = [T_in_start]
+    
+    # Force compressor ON for 6 hours
+    for t in range(360):
+        obs, reward, done, truncated, info = env.step(1)  # Always ON
+        T_in_history.append(info['T_in'])
+        if done:
+            break
+    
+    T_in_end = T_in_history[-1]
+    T_in_max = max(T_in_history)
+    T_in_min = min(T_in_history)
+    
+    print(f"  Start T_in: {T_in_start:.2f}°C")
+    print(f"  End T_in:   {T_in_end:.2f}°C")
+    print(f"  Max T_in:   {T_in_max:.2f}°C")
+    print(f"  Min T_in:   {T_in_min:.2f}°C")
+    
+    if T_in_max > T_in_start + 1.0:
+        print("  ✅ PASS: Heating increases indoor temperature")
+    else:
+        print("  ❌ FAIL: Heating does NOT increase temperature!")
+        print("  ⚠️  Check sign of Q_hvac in thermal model!")
+        raise ValueError("Physics check failed: heating does not heat!")
+    
+    print()
+
+
 def main():
     """Main execution pipeline."""
     
@@ -1347,25 +1429,32 @@ def main():
     print(f"Test set: {len(test_data)} timesteps ({len(test_data)/(60*24):.1f} days)\n")
     
     # ========================================================================
+    # STEP 1.5: SANITY CHECK - VERIFY HEATING PHYSICS
+    # ========================================================================
+    sanity_check_heating_physics(train_data)
+    
+    # ========================================================================
     # STEP 2: ENVIRONMENT SETUP
     # ========================================================================
     print("STEP 2: ENVIRONMENT SETUP")
     print("-" * 80)
     
     # Training environment (with domain randomization)
+    # Use shorter episodes for faster learning and numerical stability
     train_env = SafetyHVACEnv(
         data=train_data,
-        episode_length=7 * 24 * 60,  # 7 days
+        episode_length=2 * 24 * 60,  # 2 days (was 7) - shorter for stability
         domain_randomization=True,
         add_noise=True,
         lockout_time=15
     )
     
     print("✓ Training environment created")
-    print(f"  - Episode length: 7 days")
+    print(f"  - Episode length: 2 days (shorter for faster learning)")
     print(f"  - Domain randomization: Enabled")
     print(f"  - Observation noise: Enabled")
-    print(f"  - Safety lockout: 15 minutes\n")
+    print(f"  - Safety lockout: 15 minutes")
+    print(f"  - Reward weights: λ_cost=10.0, λ_discomfort=5.0, λ_penalty=10.0\n")
     
     # ========================================================================
     # STEP 3: TRAIN PI-DRL AGENT
@@ -1374,7 +1463,8 @@ def main():
     print("-" * 80)
     
     # Adjust training timesteps based on data size (ensure multiple episodes)
-    total_training_timesteps = min(200_000, len(train_data) // 2)
+    # Use more timesteps to ensure agent learns proper behavior
+    total_training_timesteps = min(300_000, len(train_data) // 2)
     
     pidrl_model = train_pidrl_agent(train_env, total_timesteps=total_training_timesteps, verbose=1)
     

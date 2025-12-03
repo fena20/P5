@@ -1,5 +1,0 @@
-Metric,Unit,Baseline,PI-DRL,Improvement
-Total Cost,$,21.43,0.00,100.0%
-Total Energy,kWh,134.27,0.00,100.0%
-Total Discomfort,°C²·min,19924.96,46237.11,-132.1%
-Compressor Cycles,count,1,0,100.0%
